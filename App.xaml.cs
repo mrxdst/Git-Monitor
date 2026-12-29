@@ -1,15 +1,11 @@
-﻿using H.NotifyIcon;
-using Microsoft.Toolkit.Uwp.Notifications;
+﻿using Microsoft.UI.Xaml;
+using Microsoft.Windows.AppNotifications;
 using System;
-using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
-using System.Data;
 using System.Linq;
-using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
-using System.Windows;
 
 namespace Git_Monitor;
 
@@ -19,59 +15,74 @@ public partial class App : Application
 
     private readonly CancellationTokenSource TokenSource = new();
 
+    // Held for the lifetime of the process, so that it isn't garbage collected and released
+    private static Mutex? InstanceMutex;
+
     private MainWindow? Win;
 
-    protected override void OnStartup(StartupEventArgs e)
+    public App()
     {
-        var _ = new Mutex(true, @"Local\{9D07569F-6BE9-4B90-9F92-B1056DE43C04}", out var createdNew);
+        InitializeComponent();
+    }
+
+    protected override void OnLaunched(LaunchActivatedEventArgs e)
+    {
+        InstanceMutex = new Mutex(true, @"Local\{9D07569F-6BE9-4B90-9F92-B1056DE43C04}", out var createdNew);
 
         if (!createdNew)
         {
-            Shutdown();
+            Exit();
             return;
-        }
-
-        base.OnStartup(e);
-
-        // Upgrade settings
-        if (!Settings.Default.DidUpgrade) {
-            Settings.Default.Upgrade();
-            Settings.Default.DidUpgrade = true;
-            Settings.Default.Save();
         }
 
         Load();
         Repositories.CollectionChanged += (sender, e) => Save();
 
         Win = new MainWindow(new MainViewModel(this));
-        WindowExtensions.Show(Win);
+        Win.ShowWindow();
 
-        ToastNotificationManagerCompat.OnActivated += NotificationActivated;
+        try
+        {
+            // The handler must be added before registering, or clicks would start a new process
+            AppNotificationManager.Default.NotificationInvoked += NotificationInvoked;
+            AppNotificationManager.Default.Register();
+        }
+        catch (Exception)
+        {
+            // Monitoring still works without notifications
+        }
 
         UpdateStatusLoop();
     }
 
-    protected override void OnExit(ExitEventArgs e)
+    public async void Shutdown()
     {
-        Save();
         TokenSource.Cancel();
-        ToastNotificationManagerCompat.Uninstall();
-        base.OnExit(e);
+        Save();
+        Win?.CloseForExit();
+
+        try
+        {
+            await AppNotificationManager.Default.RemoveAllAsync();
+            AppNotificationManager.Default.UnregisterAll();
+        }
+        catch (Exception) { }
+
+        Exit();
     }
 
-    private void NotificationActivated(ToastNotificationActivatedEventArgsCompat toastArgs)
+    // Raised on a background thread
+    private void NotificationInvoked(AppNotificationManager sender, AppNotificationActivatedEventArgs e)
     {
-        if (Win == null) return;
-        Application.Current.Dispatcher.Invoke(() =>
+        Win?.DispatcherQueue.TryEnqueue(() =>
         {
-            var args = ToastArguments.Parse(toastArgs.Argument);
             GitRepository? repo = null;
-            if (args.TryGetValue("repository", out string repositoryPath))
+            if (e.Arguments.TryGetValue("repository", out var repositoryPath))
             {
                 repo = Repositories.FirstOrDefault(r => r.Path == repositoryPath);
             }
 
-            args.TryGetValue("action", out string action);
+            e.Arguments.TryGetValue("action", out var action);
             switch (action)
             {
                 case "pull":
@@ -85,7 +96,7 @@ public partial class App : Application
                     break;
                 default:
                     Win.VM.SelectedRepository = repo;
-                    WindowExtensions.Show(Win);
+                    Win.ShowWindow();
                     break;
             }
         });
@@ -102,15 +113,15 @@ public partial class App : Application
                 await repo.UpdateStatus(fetch: true, notify: true);
             }
 
+            // Always wait a little, so that a tiny interval can't block the UI thread
             var delta = Settings.Default.UpdateInterval - (DateTimeOffset.Now - start);
-            if (delta > TimeSpan.Zero)
-            {
-                await Task.Delay(delta);
-            }
+            await Task.Delay(delta > TimeSpan.FromSeconds(1) ? delta : TimeSpan.FromSeconds(1));
         }
     }
 
-    private void RepositoryPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    private void RepositoryPropertyChanged(object? sender, PropertyChangedEventArgs e) => RefreshUpdateNeeded();
+
+    private void RefreshUpdateNeeded()
     {
         if (Win == null) return;
         Win.VM.UpdateNeeded = Repositories.Any(r => r.UpdateNeeded);
@@ -139,14 +150,12 @@ public partial class App : Application
         Repositories.Remove(repository);
         repository.PropertyChanged -= RepositoryPropertyChanged;
         repository.Dispose();
+        RefreshUpdateNeeded();
     }
 
     private void Load()
     {
-        var repoPaths = JsonSerializer.Deserialize<List<string>>(Settings.Default.RepositoryPaths)!;
-        repoPaths.Sort(StringComparer.CurrentCulture);
-
-        foreach (var path in repoPaths)
+        foreach (var path in Settings.Default.RepositoryPaths.Order(StringComparer.CurrentCulture))
         {
             var repository = new GitRepository(path);
             repository.PropertyChanged += RepositoryPropertyChanged;
@@ -154,10 +163,5 @@ public partial class App : Application
         }
     }
 
-    private void Save()
-    {
-        var repoPaths = Repositories.Select(r => r.Path).ToList();
-        Settings.Default.RepositoryPaths = JsonSerializer.Serialize(repoPaths);
-        Settings.Default.Save();
-    }
+    private void Save() => Settings.Default.RepositoryPaths = Repositories.Select(r => r.Path).ToArray();
 }

@@ -1,8 +1,7 @@
-﻿using System;
+﻿using Microsoft.UI.Xaml;
+using System;
 using System.Runtime.InteropServices;
 using System.Text.Json.Serialization;
-using System.Windows;
-using System.Windows.Interop;
 
 namespace Git_Monitor;
 
@@ -15,7 +14,7 @@ public static partial class WindowPlacementHelper
             wp.length = Marshal.SizeOf(typeof(WindowPlacement));
             wp.flags = 0;
             wp.showCmd = (wp.showCmd == SwShowminimized ? SwShownormal : wp.showCmd);
-            var hwnd = new WindowInteropHelper(window).Handle;
+            var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(window);
             _SetWindowPlacement(hwnd, ref wp);
         }
         catch
@@ -27,7 +26,7 @@ public static partial class WindowPlacementHelper
     public static WindowPlacement GetWindowPlacement(Window window)
     {
         WindowPlacement wp;
-        var hwnd = new WindowInteropHelper(window).Handle;
+        var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(window);
         _GetWindowPlacement(hwnd, out wp);
         return wp;
     }

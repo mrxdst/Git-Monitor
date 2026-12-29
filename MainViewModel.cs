@@ -1,7 +1,5 @@
-﻿using System;
-using System.Collections.ObjectModel;
+﻿using System.Collections.ObjectModel;
 using System.ComponentModel;
-using System.Windows.Media.Imaging;
 
 namespace Git_Monitor;
 
@@ -10,9 +8,6 @@ public class MainViewModel : INotifyPropertyChanged
     public event PropertyChangedEventHandler? PropertyChanged;
 
     private readonly App App;
-
-    private readonly static BitmapImage IconOK = new(new Uri("pack://application:,,,/Assets/icon_ok.ico"));
-    private readonly static BitmapImage IconBad = new(new Uri("pack://application:,,,/Assets/icon_bad.ico"));
 
     public ObservableCollection<GitRepository> Repositories => App.Repositories;
 
@@ -25,6 +20,7 @@ public class MainViewModel : INotifyPropertyChanged
         }
         set
         {
+            if (_SelectedRepository == value) return;
             _SelectedRepository = value;
             PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(SelectedRepository)));
             PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(HasSelection)));
@@ -42,13 +38,11 @@ public class MainViewModel : INotifyPropertyChanged
         }
         set
         {
+            if (_UpdateNeeded == value) return;
             _UpdateNeeded = value;
             PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(UpdateNeeded)));
-            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(StatusIcon)));
         }
     }
-
-    public BitmapImage StatusIcon => UpdateNeeded ? IconBad : IconOK;
 
     public MainViewModel(App app)
     {

@@ -1,4 +1,5 @@
-﻿using Microsoft.Toolkit.Uwp.Notifications;
+﻿using Microsoft.Windows.AppNotifications;
+using Microsoft.Windows.AppNotifications.Builder;
 using System;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -40,7 +41,9 @@ public class GitRepository : INotifyPropertyChanged, IDisposable
         }
     }
 
-    private Task? UpdateTask;
+    private record struct Status(string? ErrorText, uint CommitsBehind = 0, uint CommitsAhead = 0, uint UncommittedChanges = 0);
+
+    private Task<Status>? UpdateTask;
     private bool InitialLoaded = false;
     private readonly CancellationTokenSource TokenSource = new();
 
@@ -51,6 +54,13 @@ public class GitRepository : INotifyPropertyChanged, IDisposable
         Path = path;
     }
 
+    /// <summary>The name that screen readers use for the list item.</summary>
+    public override string ToString() => Path;
+
+    /// <summary>
+    /// Must be called on the UI thread. Git runs in the background,
+    /// but properties only change on the UI thread since they are bound to controls.
+    /// </summary>
     public async Task UpdateStatus(bool fetch, bool notify)
     {
         if (UpdateTask != null)
@@ -59,67 +69,29 @@ public class GitRepository : INotifyPropertyChanged, IDisposable
             return;
         }
 
-        var token = CancellationTokenSource.CreateLinkedTokenSource(TokenSource.Token, new CancellationTokenSource(Settings.Default.Timeout).Token).Token;
+        using var timeoutSource = new CancellationTokenSource(Settings.Default.Timeout);
+        using var linkedSource = CancellationTokenSource.CreateLinkedTokenSource(TokenSource.Token, timeoutSource.Token);
+        var token = linkedSource.Token;
 
         if (token.IsCancellationRequested) return;
 
         var _updateNeeded = UpdateNeeded;
 
-        UpdateTask = Task.Run(async () =>
+        IsFetching = fetch;
+        UpdateTask = Task.Run(() => QueryStatus(fetch, token));
+        ReportStatusChange();
+
+        var status = await UpdateTask;
+
+        ErrorText = status.ErrorText;
+        if (!Error)
         {
-            IsFetching = fetch;
-            ReportStatusChange();
-
-            try
-            {
-                if (fetch)
-                {
-                    var (fetchExitCode, fetchErr, _) = await RunCommand("git", "fetch --all --quiet", token);
-                    if (fetchExitCode != 0)
-                    {
-                        ErrorText = fetchErr;
-                        return;
-                    }
-                }
-
-                var (behindExitCode, behindErr, behindOut) = await RunCommand("git", "rev-list --count HEAD..@{u}", token);
-                if (behindExitCode != 0)
-                {
-                    ErrorText = behindErr;
-                    return;
-                }
-
-                var (aheadExitCode, aheadErr, aheadOut) = await RunCommand("git", "rev-list --count @{u}..HEAD", token);
-                if (aheadExitCode != 0)
-                {
-                    ErrorText = aheadErr;
-                    return;
-                }
-
-                var (statusExitCode, statusdErr, statusOut) = await RunCommand("git", "status --untracked-files=all --no-renames --porcelain=1", token);
-                if (statusExitCode != 0)
-                {
-                    ErrorText = statusdErr;
-                    return;
-                }
-
-                ErrorText = null;
-                CommitsBehind = uint.Parse(behindOut, CultureInfo.InvariantCulture);
-                CommitsAhead = uint.Parse(aheadOut, CultureInfo.InvariantCulture);
-                UncommittedChanges = (uint)statusOut.Split('\n').Where(s => s != "").Count();
-            }
-            catch (Exception ex)
-            {
-                ErrorText = ex.Message;
-            }
-            finally
-            {
-                InitialLoaded = true;
-                IsFetching = false;
-            }
-        });
-
-        await UpdateTask;
+            CommitsBehind = status.CommitsBehind;
+            CommitsAhead = status.CommitsAhead;
+            UncommittedChanges = status.UncommittedChanges;
+        }
+        InitialLoaded = true;
+        IsFetching = false;
         UpdateTask = null;
         ReportStatusChange();
 
@@ -127,31 +99,46 @@ public class GitRepository : INotifyPropertyChanged, IDisposable
 
         if (notify && !_updateNeeded && UpdateNeeded)
         {
-            new ToastContentBuilder()
-                .AddArgument("repository", Path)
-                .AddText("Update needed")
-                .AddText(Path)
-                .AddButton(new ToastButton()
-                    .SetContent("Pull")
-                    .AddArgument("action", "pull")
-                )
-                .AddButton(new ToastButton()
-                    .SetContent("Log")
-                    .AddArgument("action", "log")
-                )
-                .AddButton(new ToastButton()
-                    .SetContent("Open")
-                    .AddArgument("action", "open")
-                )
-                .Show(toast =>
-                {
-                    toast.Tag = GetHashCode().ToString();
-                });
+            ShowNotification();
         }
         else if (_updateNeeded && !UpdateNeeded)
         {
             RemoveNotification();
         }
+    }
+
+    /// <summary>Never throws; failures are returned as an error text.</summary>
+    private async Task<Status> QueryStatus(bool fetch, CancellationToken token)
+    {
+        try
+        {
+            if (fetch)
+            {
+                var (fetchExitCode, fetchErr, _) = await RunCommand("git", "fetch --all --quiet", token);
+                if (fetchExitCode != 0) return Failed(fetchErr);
+            }
+
+            var (behindExitCode, behindErr, behindOut) = await RunCommand("git", "rev-list --count HEAD..@{u}", token);
+            if (behindExitCode != 0) return Failed(behindErr);
+
+            var (aheadExitCode, aheadErr, aheadOut) = await RunCommand("git", "rev-list --count @{u}..HEAD", token);
+            if (aheadExitCode != 0) return Failed(aheadErr);
+
+            var (statusExitCode, statusErr, statusOut) = await RunCommand("git", "status --untracked-files=all --no-renames --porcelain=1", token);
+            if (statusExitCode != 0) return Failed(statusErr);
+
+            return new Status(
+                ErrorText: null,
+                CommitsBehind: uint.Parse(behindOut, CultureInfo.InvariantCulture),
+                CommitsAhead: uint.Parse(aheadOut, CultureInfo.InvariantCulture),
+                UncommittedChanges: (uint)statusOut.Split('\n').Count(s => s != ""));
+        }
+        catch (Exception ex)
+        {
+            return Failed(ex.Message);
+        }
+
+        static Status Failed(string error) => new(error);
     }
 
     private void ReportStatusChange()
@@ -167,7 +154,37 @@ public class GitRepository : INotifyPropertyChanged, IDisposable
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(StatusText)));
     }
 
-    private void RemoveNotification() => ToastNotificationManagerCompat.History.Remove(GetHashCode().ToString());
+    private string NotificationTag => GetHashCode().ToString(CultureInfo.InvariantCulture);
+
+    private void ShowNotification()
+    {
+        try
+        {
+            var notification = new AppNotificationBuilder()
+                .AddArgument("repository", Path)
+                .AddText("Update needed")
+                .AddText(Path)
+                .AddButton(ActionButton("Pull", "pull"))
+                .AddButton(ActionButton("Log", "log"))
+                .AddButton(ActionButton("Open", "open"))
+                .SetTag(NotificationTag)
+                .BuildNotification();
+            AppNotificationManager.Default.Show(notification);
+        }
+        catch (Exception) { }
+
+        AppNotificationButton ActionButton(string text, string action) =>
+            new AppNotificationButton(text).AddArgument("repository", Path).AddArgument("action", action);
+    }
+
+    private async void RemoveNotification()
+    {
+        try
+        {
+            await AppNotificationManager.Default.RemoveByTagAsync(NotificationTag);
+        }
+        catch (Exception) { }
+    }
 
     public void OpenFolder()
     {
@@ -235,8 +252,11 @@ public class GitRepository : INotifyPropertyChanged, IDisposable
             RedirectStandardError = true,
             RedirectStandardOutput = true
         })!;
-        var stdErr = (await ps.StandardError.ReadToEndAsync(cancellationToken)).TrimEnd('\r', '\n');
-        var stdOut = (await ps.StandardOutput.ReadToEndAsync(cancellationToken)).TrimEnd('\r', '\n');
+        // Read both at once: git blocks if either pipe fills up while the other is being read
+        var stdErrTask = ps.StandardError.ReadToEndAsync(cancellationToken);
+        var stdOutTask = ps.StandardOutput.ReadToEndAsync(cancellationToken);
+        var stdErr = (await stdErrTask).TrimEnd('\r', '\n');
+        var stdOut = (await stdOutTask).TrimEnd('\r', '\n');
         await ps.WaitForExitAsync(cancellationToken);
         return (ps.ExitCode, stdErr, stdOut);
     }
